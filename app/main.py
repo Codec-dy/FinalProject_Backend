@@ -1,6 +1,8 @@
+import hashlib
 import datetime
 import json
 import logging
+import secrets
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -20,10 +22,13 @@ from .services.summaryCalc import build_session_summary
 
 from .models.driving_session import DrivingSession
 from .models.user import User
+from .models.auth_session import AuthSession
 from .models.vehicle import Vehicle
 from .models.diagnostic import Diagnostics
 from .models.telemetry import Telemetry
 from .models.maintenance import Maintenance
+from .models.notification import Notification
+from .models.notification_device import NotificationDevice
 from .models.session_summary import SessionSummary
 from .models.vehicle_health_assessment import (
     SystemHealthAssessment,
@@ -32,8 +37,10 @@ from .models.vehicle_health_assessment import (
 )
 from .database.databaseConnection import engine, get_db
 from .routes.vehicle_visualization import router as vehicle_visualization_router
+from .services.notification_push import send_notification_push
 
 logger = logging.getLogger(__name__)
+HIGH_COOLANT_TEMPERATURE_C = 90.0
 
 
 class Signup(BaseModel):
@@ -54,6 +61,9 @@ class Login(BaseModel):
     email: str
     password: str
 
+class SessionToken(BaseModel):
+    refresh_token: str = Field(min_length=32, max_length=128)
+
 class ChangePassword(BaseModel):
     email: str
     current_password: str
@@ -64,6 +74,10 @@ class MaintenanceCreate(BaseModel):
     title: str
     scheduled_date: datetime.date
     notes: str | None = None
+
+class DeviceTokenRegistration(BaseModel):
+    user_id: UUID
+    fcm_token: str = Field(min_length=1, max_length=512)
 
 class VehicleUpdate(BaseModel):
     mileage: int = Field(ge=0)
@@ -121,6 +135,38 @@ def _maintenance_payload(record: Maintenance) -> dict[str, Any]:
         else None,
     }
 
+def _notification_payload(record: Notification) -> dict[str, Any]:
+    return {
+        "id": str(record.id),
+        "vehicle_id": str(record.vehicle_id),
+        "event_type": record.event_type,
+        "header": record.header,
+        "notes": record.notes,
+        "detected_at": record.detected_at.isoformat(),
+        "is_read": record.is_read,
+    }
+
+
+def _record_notification(
+    db: Session,
+    *,
+    vehicle_id: UUID,
+    event_type: str,
+    header: str,
+    notes: str,
+    detected_at: datetime.datetime | None = None,
+) -> Notification:
+    record = Notification(
+        vehicle_id=vehicle_id,
+        event_type=event_type,
+        header=header,
+        notes=notes,
+        detected_at=detected_at or datetime.datetime.now(datetime.timezone.utc),
+    )
+    db.add(record)
+    db.flush()
+    return record
+
 
 try:
     connection = engine.connect()
@@ -147,7 +193,10 @@ app.include_router(vehicle_visualization_router)
 
 @app.on_event("startup")
 def create_additional_tables() -> None:
+    AuthSession.__table__.create(bind=engine, checkfirst=True)
     Maintenance.__table__.create(bind=engine, checkfirst=True)
+    Notification.__table__.create(bind=engine, checkfirst=True)
+    NotificationDevice.__table__.create(bind=engine, checkfirst=True)
     VehicleHealthAssessment.__table__.create(bind=engine, checkfirst=True)
     SystemHealthAssessment.__table__.create(bind=engine, checkfirst=True)
     VehicleHealthFinding.__table__.create(bind=engine, checkfirst=True)
@@ -164,17 +213,110 @@ async def raspberry_pi_test():
 def login(login: Login, db: Session = Depends(get_db)):
     try:
         user = db.query(User).filter(User.email == login.email).first()
-        if not user or user.password_hash != login.password:
-            return {"message": "Invalid email or password", "success": False}
-
-        userInfo = get_user_info(user_id=str(user.id), db=db)
-        vehicleInfo = get_vehicle_info(user_id=str(user.id), db=db)
-        print(vehicleInfo,"Here")
-        diagnosticsInfo = get_diagnostics_info(vehicle_id=str(vehicleInfo["vehicle"]["id"]), db=db)
-        print(diagnosticsInfo,"Here")
-        return {"message": "Login successful", "user_id": str(user.id), "userInfo": userInfo, "vehicleInfo": vehicleInfo, "diagnosticsInfo":diagnosticsInfo, "success": True}
+        if user and user.password_hash == login.password:
+            refresh_token = _issue_refresh_token(user, db)
+            return _login_response(user, refresh_token, db)
+        
+        return {"message": "Invalid email or password", "success": False}
     except Exception as e:
         raise e
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _issue_refresh_token(user: User, db: Session) -> str:
+    refresh_token = secrets.token_urlsafe(48)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.add(
+        AuthSession(
+            user_id=user.id,
+            refresh_token_hash=_token_hash(refresh_token),
+            expires_at=now + datetime.timedelta(days=30),
+        )
+    )
+    db.commit()
+    return refresh_token
+
+
+def _login_response(
+    user: User,
+    refresh_token: str,
+    db: Session,
+) -> dict[str, Any]:
+    user_info = get_user_info(user_id=str(user.id), db=db)
+    vehicle_info = get_vehicle_info(user_id=str(user.id), db=db)
+    vehicle = vehicle_info.get("vehicle") if vehicle_info else None
+    diagnostics_info = (
+        get_diagnostics_info(vehicle_id=str(vehicle["id"]), db=db)
+        if vehicle
+        else None
+    )
+    return {
+        "message": "Login successful",
+        "user_id": str(user.id),
+        "userInfo": user_info,
+        "vehicleInfo": vehicle_info,
+        "diagnosticsInfo": diagnostics_info,
+        "refresh_token": refresh_token,
+        "success": True,
+    }
+
+
+@app.post("/api/session/refresh")
+def refresh_session(
+    token_request: SessionToken,
+    db: Session = Depends(get_db),
+):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    auth_session = (
+        db.query(AuthSession)
+        .filter(AuthSession.refresh_token_hash == _token_hash(token_request.refresh_token))
+        .with_for_update()
+        .first()
+    )
+    if (
+        auth_session is None
+        or auth_session.revoked_at is not None
+        or (
+            auth_session.expires_at.replace(tzinfo=datetime.timezone.utc)
+            if auth_session.expires_at.tzinfo is None
+            else auth_session.expires_at
+        )
+        <= now
+    ):
+        raise HTTPException(status_code=401, detail="Session is invalid or expired")
+
+    user = db.query(User).filter(User.id == auth_session.user_id).first()
+    if user is None:
+        auth_session.revoked_at = now
+        db.commit()
+        raise HTTPException(status_code=401, detail="Session user no longer exists")
+
+    refresh_token = secrets.token_urlsafe(48)
+    auth_session.refresh_token_hash = _token_hash(refresh_token)
+    auth_session.expires_at = now + datetime.timedelta(days=30)
+    auth_session.last_used_at = now
+    db.commit()
+    return _login_response(user, refresh_token, db)
+
+
+@app.post("/api/session/logout")
+def logout_session(
+    token_request: SessionToken,
+    db: Session = Depends(get_db),
+):
+    auth_session = (
+        db.query(AuthSession)
+        .filter(AuthSession.refresh_token_hash == _token_hash(token_request.refresh_token))
+        .first()
+    )
+    if auth_session is not None and auth_session.revoked_at is None:
+        auth_session.revoked_at = datetime.datetime.now(datetime.timezone.utc)
+        db.commit()
+    return {"success": True}
+
 
 @app.put("/api/change-password")
 def change_password(change: ChangePassword, db: Session = Depends(get_db)):
@@ -293,6 +435,50 @@ def get_maintenance(vehicle_id: UUID, db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/notifications")
+def get_notifications(vehicle_id: UUID, db: Session = Depends(get_db)):
+    records = (
+        db.query(Notification)
+        .filter(Notification.vehicle_id == vehicle_id)
+        .order_by(Notification.detected_at.desc())
+        .all()
+    )
+    return {
+        "success": True,
+        "notifications": [_notification_payload(record) for record in records],
+    }
+
+
+@app.post("/api/notifications/device-token")
+def register_notification_device(
+    registration: DeviceTokenRegistration,
+    db: Session = Depends(get_db),
+):
+    if not db.query(User).filter(User.id == registration.user_id).first():
+        raise HTTPException(status_code=404, detail="User not found")
+
+    device = (
+        db.query(NotificationDevice)
+        .filter(NotificationDevice.fcm_token == registration.fcm_token)
+        .first()
+    )
+    if device:
+        device.user_id = registration.user_id
+    else:
+        device = NotificationDevice(
+            user_id=registration.user_id,
+            fcm_token=registration.fcm_token,
+        )
+        db.add(device)
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"success": True, "message": "Notification device registered"}
+
+
 @app.post("/api/maintenance")
 def create_maintenance(
     maintenance: MaintenanceCreate,
@@ -311,8 +497,21 @@ def create_maintenance(
         scheduled_date=maintenance.scheduled_date,
     )
     db.add(record)
+    notification = _record_notification(
+        db,
+        vehicle_id=record.vehicle_id,
+        event_type="maintenance",
+        header="Maintenance scheduled",
+        notes=(
+            f"{record.title} is scheduled for "
+            f"{record.scheduled_date.isoformat()}."
+            + (f" {record.notes}" if record.notes else "")
+        ),
+    )
     db.commit()
     db.refresh(record)
+    db.refresh(notification)
+    send_notification_push(db, notification)
     return {
         "success": True,
         "message": "Maintenance scheduled",
@@ -585,7 +784,26 @@ def get_diagnostics_info(vehicle_id: str, db: Session = Depends(get_db)):
 def add_telemetry_data(telemetry: list[TelemetryInfo], db: Session = Depends(get_db)):
     try:
         telemetry_records = []
+        notifications = []
+        previous_coolant_by_vehicle: dict[UUID, float | None] = {}
         for data in telemetry:
+            if (
+                data.vehicle_id is not None
+                and data.vehicle_id not in previous_coolant_by_vehicle
+            ):
+                previous = (
+                    db.query(Telemetry.coolant_temperature)
+                    .filter(
+                        Telemetry.vehicle_id == data.vehicle_id,
+                        Telemetry.coolant_temperature.is_not(None),
+                    )
+                    .order_by(Telemetry.timestamp.desc())
+                    .first()
+                )
+                previous_coolant_by_vehicle[data.vehicle_id] = (
+                    previous[0] if previous else None
+                )
+
             telemetry_data = Telemetry(
                 vehicle_id=data.vehicle_id,
                 driving_session_id=data.driving_session_id,
@@ -608,15 +826,49 @@ def add_telemetry_data(telemetry: list[TelemetryInfo], db: Session = Depends(get
             db.add(telemetry_data)
             telemetry_records.append(telemetry_data)
 
+            if data.vehicle_id is not None and data.coolant_temperature is not None:
+                previous_temperature = previous_coolant_by_vehicle[
+                    data.vehicle_id
+                ]
+                if (
+                    data.coolant_temperature >= HIGH_COOLANT_TEMPERATURE_C
+                    and (
+                        previous_temperature is None
+                        or previous_temperature < HIGH_COOLANT_TEMPERATURE_C
+                    )
+                ):
+                    notifications.append(
+                        _record_notification(
+                            db,
+                            vehicle_id=data.vehicle_id,
+                            event_type="predictive_fault",
+                            header="High coolant temperature detected",
+                            notes=(
+                                f"Coolant temperature reached "
+                                f"{data.coolant_temperature:.1f}°C. "
+                                "Stop safely and allow the engine to cool before "
+                                "checking the cooling system."
+                            ),
+                            detected_at=data.timestamp,
+                        )
+                    )
+                previous_coolant_by_vehicle[data.vehicle_id] = (
+                    data.coolant_temperature
+                )
+
         if not telemetry_records:
             return {"message": "Telemetry list cannot be empty", "success": False}
 
         db.commit()
         db.refresh(telemetry_records[-1])
+        for notification in notifications:
+            db.refresh(notification)
+            send_notification_push(db, notification)
         return {
             "message": "Telemetry data added successfully",
             "success": True,
-            "telemetry_id": str(telemetry_records[-1].id)
+            "telemetry_id": str(telemetry_records[-1].id),
+            "notifications_created": len(notifications),
         }
     except Exception as e:
         db.rollback()
@@ -688,10 +940,30 @@ def end_driving_session(driving_session_id: str, end_time: datetime.datetime = N
         )
         db.commit()
         db.refresh(driving_session)
+        telemetry_exists = (
+            db.query(Telemetry.id)
+            .filter(Telemetry.driving_session_id == driving_session.id)
+            .first()
+        )
+        existing_assessment = (
+            db.query(VehicleHealthAssessment.id)
+            .filter(
+                VehicleHealthAssessment.driving_session_id
+                == driving_session.id
+            )
+            .first()
+        )
+        analysis_status = "no_telemetry"
+        if existing_assessment is not None:
+            analysis_status = "already_analyzed"
+        elif telemetry_exists is not None:
+            analyze_session(str(driving_session.id), db)
+            analysis_status = "completed"
         return {
             "message": "Driving session ended successfully",
             "success": True,
-            "driving_session_id": str(driving_session.id)
+            "driving_session_id": str(driving_session.id),
+            "analysis_status": analysis_status,
         }
     except Exception as e:
         db.rollback()
@@ -741,8 +1013,18 @@ def add_diagnostics_info(info: DiagnosticsInfo, db: Session = Depends(get_db)):
         )
         db.add(data)
         db.flush()
+        notification = _record_notification(
+            db,
+            vehicle_id=data.vehicle_id,
+            event_type="diagnostic",
+            header=f"Error code detected: {data.code}",
+            notes=f"{data.title}. {data.description}",
+            detected_at=data.detected_at,
+        )
         db.commit()
         db.refresh(data)
+        db.refresh(notification)
+        send_notification_push(db, notification)
         return {
             "message": "Diagnostics info added successfully",
             "success": True,
@@ -752,6 +1034,47 @@ def add_diagnostics_info(info: DiagnosticsInfo, db: Session = Depends(get_db)):
         db.rollback()
         raise e
 
+
+
+@app.get("/api/system_health_assessments")
+def get_system_health_assessments(
+    vehicle_id: UUID,
+    db: Session = Depends(get_db),
+):
+    assessment = (
+        db.query(VehicleHealthAssessment)
+        .filter(VehicleHealthAssessment.vehicle_id == vehicle_id)
+        .order_by(VehicleHealthAssessment.created_at.desc())
+        .first()
+    )
+    if assessment is None:
+        return {
+            "success": True,
+            "message": "No system health assessments found",
+            "assessments": [],
+        }
+
+    systems = (
+        db.query(SystemHealthAssessment)
+        .filter(SystemHealthAssessment.assessment_id == assessment.id)
+        .order_by(SystemHealthAssessment.system)
+        .all()
+    )
+    return {
+        "success": True,
+        "assessment_id": str(assessment.id),
+        "assessment_created_at": assessment.created_at.isoformat(),
+        "assessments": [
+            {
+                "system": system.system,
+                "status": system.status,
+                "summary": system.summary,
+                "supporting_evidence": system.supporting_evidence,
+                "limitations": system.limitations,
+            }
+            for system in systems
+        ],
+    }
 
 
 #SummaryRoute
@@ -838,7 +1161,9 @@ def analyze_session(drivingSession=None, db: Session = Depends(get_db)):
         
         session = create_session_summary(last_session.id,db)
 
-    vehicle = db.query(Vehicle).filter(Vehicle.id ==session["vehicle_id"]).first()
+    session_id = UUID(session["driving_session_id"])
+    vehicle_id = UUID(session["vehicle_id"])
+    vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
         raise HTTPException(status_code=404, detail="Vehicle not found")
     
@@ -849,9 +1174,10 @@ def analyze_session(drivingSession=None, db: Session = Depends(get_db)):
 },session)
     try:
         # 4. Save overall health assessment
+        notifications = []
         assessment = VehicleHealthAssessment(
-            vehicle_id=vehicle.id,
-            driving_session_id=drivingSession,
+            vehicle_id=vehicle_id,
+            driving_session_id=session_id,
             overall_status=analysis.overall_status,
             overall_summary=analysis.overall_summary,
             data_quality=analysis.data_quality.quality,
@@ -903,9 +1229,40 @@ def analyze_session(drivingSession=None, db: Session = Depends(get_db)):
                 )
 
                 db.add(finding_record)
+                if finding.severity in {"investigate", "urgent"}:
+                    finding_notes = (
+                        f"{finding.observed_evidence} {finding.interpretation}"
+                    ).strip()
+                    if finding.recommended_actions:
+                        finding_notes += (
+                            " Recommended action: "
+                            + "; ".join(finding.recommended_actions)
+                        )
+                    notifications.append(
+                        _record_notification(
+                            db,
+                            vehicle_id=vehicle.id,
+                            event_type="predictive_fault",
+                            header=finding.title,
+                            notes=finding_notes,
+                        )
+                    )
+
+        notifications.append(
+            _record_notification(
+                db,
+                vehicle_id=vehicle.id,
+                event_type="maintenance",
+                header="Vehicle health analysis complete",
+                notes=analysis.overall_summary,
+            )
+        )
 
         # 7. Commit all records
         db.commit()
+        for notification in notifications:
+            db.refresh(notification)
+            send_notification_push(db, notification)
 
         # 8. Return the original AI analysis
         return analysis
