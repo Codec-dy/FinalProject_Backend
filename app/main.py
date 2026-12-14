@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from .services.aiprocess import (
     OPENAI_MODEL,
+    analyze_diagnostic_codes,
     analyze_vehicle_data,
     client as openai_client,
 )
@@ -101,6 +102,10 @@ class DiagnosticsInfo(BaseModel):
     causes: list[str]
     recommended: str
     cost_to_repair: str
+
+class DTCScanRequest(BaseModel):
+    vehicle_id: UUID
+    codes: list[str] = Field(min_length=1, max_length=100)
 
 class TelemetryInfo(BaseModel):
     vehicle_id: UUID | None = None
@@ -1033,6 +1038,112 @@ def add_diagnostics_info(info: DiagnosticsInfo, db: Session = Depends(get_db)):
     except Exception as e:
         db.rollback()
         raise e
+
+
+@app.post("/api/diagnostics/scan")
+def analyze_and_add_diagnostic_codes(
+    request: DTCScanRequest,
+    db: Session = Depends(get_db),
+):
+    vehicle = db.query(Vehicle).filter(Vehicle.id == request.vehicle_id).first()
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+
+    codes = list(dict.fromkeys(
+        code.strip().upper() for code in request.codes if code.strip()
+    ))
+    if not codes:
+        raise HTTPException(status_code=422, detail="At least one DTC is required")
+
+    try:
+        analysis = analyze_diagnostic_codes(
+            codes,
+            {
+                "make": vehicle.make,
+                "model": vehicle.model,
+                "year": vehicle.year,
+                "engine": vehicle.engine,
+            },
+        )
+    except APIError as error:
+        logger.exception("DTC analysis request to OpenAI failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Diagnostic analysis is temporarily unavailable.",
+        ) from error
+    except RuntimeError as error:
+        logger.exception("DTC analysis did not return structured results")
+        raise HTTPException(
+            status_code=502,
+            detail="Diagnostic analysis returned no usable results.",
+        ) from error
+
+    requested_codes = set(codes)
+    added_diagnostics = []
+    notifications = []
+    seen_codes = set()
+
+    try:
+        for finding in analysis.findings:
+            code = finding.code.strip().upper()
+            if code not in requested_codes or code in seen_codes:
+                continue
+            seen_codes.add(code)
+
+            existing = (
+                db.query(Diagnostics)
+                .filter(
+                    Diagnostics.vehicle_id == vehicle.id,
+                    Diagnostics.code == code,
+                    Diagnostics.cleared_at.is_(None),
+                )
+                .first()
+            )
+            if existing:
+                continue
+
+            diagnostic = Diagnostics(
+                vehicle_id=vehicle.id,
+                title=finding.title,
+                code=code,
+                description=finding.description,
+                severity=finding.severity,
+                causes=finding.causes,
+                recommended=finding.recommended,
+                cost_to_repair=finding.cost_to_repair,
+            )
+            db.add(diagnostic)
+            db.flush()
+            notification = _record_notification(
+                db,
+                vehicle_id=vehicle.id,
+                event_type="diagnostic",
+                header=f"Error code detected: {code}",
+                notes=f"{diagnostic.title}. {diagnostic.description}",
+                detected_at=diagnostic.detected_at,
+            )
+            added_diagnostics.append(diagnostic)
+            notifications.append(notification)
+
+        db.commit()
+        for diagnostic, notification in zip(added_diagnostics, notifications):
+            db.refresh(diagnostic)
+            db.refresh(notification)
+            send_notification_push(db, notification)
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "success": True,
+        "message": analysis.overall_summary,
+        "diagnostics_added": len(added_diagnostics),
+        "diagnostics": [
+            {"code": diagnostic.code, "title": diagnostic.title}
+            for diagnostic in added_diagnostics
+        ],
+        "limitations": analysis.limitations,
+    }
 
 
 

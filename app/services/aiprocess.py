@@ -31,12 +31,13 @@ client = OpenAI(api_key=OPENAI_API_KEY)
 # ---------------------------------------------------------
 
 class DiagnosticFinding(BaseModel):
+    title: str
     code: str
     description: str
-    possible_causes: list[str]
-    recommended_actions: list[str]
     severity: Literal["informational", "monitor", "investigate", "urgent"]
-    confidence: Literal["low", "medium", "high"]
+    causes: list[str]
+    recommended: str
+    cost_to_repair: str
 
 
 class DiagnosticAnalysis(BaseModel):
@@ -153,6 +154,17 @@ Rules:
 8. If a code cannot be interpreted reliably from the supplied
    information, state that limitation.
 9. Return concise, practical advice suitable for a vehicle owner.
+10. Return one finding per supplied code, using these fields:
+    title, code, description, severity, causes, recommended, and
+    cost_to_repair.
+11. Use a short, owner-friendly title and a concise recommended
+    action string. Use an empty causes list when none can be
+    supported.
+12. Give cost_to_repair as a clearly labeled rough USD range when
+    possible, and state that actual costs vary. If a range cannot
+    be responsibly estimated from the code and vehicle context,
+    say that inspection is required rather than inventing a figure.
+13. Do not present a cost range as a quote or confirmed repair cost.
 """
 
 
@@ -829,15 +841,14 @@ def analyze_diagnostic_codes(
     codes: list[str],
     vehicle: dict,
 ) -> DiagnosticAnalysis:
-    """
-    Explain supplied diagnostic trouble codes.
+    """Return DTC findings in the structure persisted by the API.
 
     Args:
         codes: Diagnostic trouble codes read from the vehicle.
         vehicle: Vehicle information, such as make, model, and year.
 
     Returns:
-        Structured diagnostic analysis.
+        Structured analysis with findings matching the diagnostics record fields.
     """
 
     if not codes:
